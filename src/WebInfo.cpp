@@ -74,14 +74,14 @@ static bool jsonInt64(const String& body, const char* key, int64_t& out) {
   return true;
 }
 
-bool fetchBedState(const char* url, uint32_t timeoutMs, BedState& out) {
+int fetchBedState(const char* url, uint32_t timeoutMs, BedState& out) {
   HTTPClient http;
   http.setConnectTimeout(timeoutMs);
   http.setTimeout(timeoutMs);
-  if (!http.begin(url)) return false;
+  if (!http.begin(url)) return BED_FETCH_BAD_URL;
 
   const int code{http.GET()};
-  if (code != 200) { http.end(); return false; }
+  if (code != 200) { http.end(); return code; }
 
   String body{http.getString()};
   http.end();
@@ -90,11 +90,19 @@ bool fetchBedState(const char* url, uint32_t timeoutMs, BedState& out) {
   BedState s;
   if (!jsonBool(body, "left", left) || !jsonBool(body, "right", right) ||
       !jsonInt64(body, "time", s.time) || !jsonInt64(body, "lastInBed", s.lastInBed)) {
-    return false;
+    return BED_FETCH_BAD_BODY;
   }
   s.occupied = left || right;
   out = s;
-  return true;
+  return BED_FETCH_OK;
+}
+
+String bedFetchErrorString(int result) {
+  if (result == BED_FETCH_OK)       return String("ok");
+  if (result == BED_FETCH_BAD_URL)  return String("bad URL");
+  if (result == BED_FETCH_BAD_BODY) return String("bad response body");
+  if (result < 0)                   return HTTPClient::errorToString(result);
+  return String("HTTP ") + result;
 }
 
 void initTime(const char* posixTz) {

@@ -33,6 +33,8 @@ void checkTimeActions();
 void fetchGeoBlocking();
 void calculateSunSchedule();
 void printMiddayTimes();
+void pollBedSensor();
+String bedStatusLine();
 void onConsoleLine(const char* line, size_t len);
 void runPendingCommand();
 void handleCommand(String cmd);
@@ -106,6 +108,15 @@ bool    g_middayValid{false};
 int32_t  g_bedOpenAt   {-1};
 uint32_t lastBedPollMs {0};
 
+// Last good bed-sensor reading, the result of the most recent poll, and how
+// many polls have failed since the last good one. The open decision only
+// uses a reading from the poll that just succeeded; these are kept around
+// for the status output.
+WebInfo::BedState g_bed{};
+bool     g_bedHaveReading  {false};
+int      g_bedLastResult   {0};  // 0 = not polled yet
+uint32_t g_bedFailsSinceOk {0};
+
 unsigned long lastWifiCheckMs     {0};
 int           lastDailyRefreshDay {-1};
 
@@ -122,19 +133,30 @@ static inline bool middayCloseActive() {
          g_currentTime >= g_middayClose && g_currentTime < g_middayOpen;
 }
 
+// Seconds between the last good bed reading's measurement and our clock.
+static inline int64_t bedReadingAge() {
+  return static_cast<int64_t>(time(nullptr)) - g_bed.time;
+}
+
+// True if the last good bed reading was taken within BED_MAX_READING_AGE of
+// our own clock (either direction, to tolerate clock skew).
+static bool bedReadingFresh() {
+  if (!g_bedHaveReading) return false;
+  const int64_t age{bedReadingAge()};
+  return age <= BED_MAX_READING_AGE && age >= -BED_MAX_READING_AGE;
+}
+
 // Asks the bed sensor (network) whether nobody's in bed now and the last 5+
 // minute occupancy ended more than BED_EMPTY_BEFORE_OPEN ago -- or there's
 // been none since the sensor booted (lastInBed 0). No response or a stale
 // reading counts as "no". A sensor reboot under a sleeper also reads 0, but
 // the occupied-now check still blocks that.
 static bool bedEmptyLongEnough() {
-  WebInfo::BedState bed;
-  if (!WebInfo::fetchBedState(BED_OCCUPANCY_URL, BED_HTTP_TIMEOUT_MS, bed)) return false;
+  pollBedSensor();
+  if (g_bedLastResult != WebInfo::BED_FETCH_OK || !bedReadingFresh()) return false;
   const int64_t nowUtc{static_cast<int64_t>(time(nullptr))};
-  const int64_t age{nowUtc - bed.time};
-  if (age > BED_MAX_READING_AGE || age < -BED_MAX_READING_AGE) return false;
-  return !bed.occupied &&
-         (bed.lastInBed == 0 || nowUtc - bed.lastInBed > BED_EMPTY_BEFORE_OPEN);
+  return !g_bed.occupied &&
+         (g_bed.lastInBed == 0 || nowUtc - g_bed.lastInBed > BED_EMPTY_BEFORE_OPEN);
 }
 
 // ============================================================================
@@ -562,6 +584,12 @@ void loop() {
 
     Serial.println(msg);
     webConsole.println(msg);
+
+    if (BED_OCCUPANCY_OPEN) {
+      const String bedMsg{bedStatusLine()};
+      Serial.println(bedMsg);
+      webConsole.println(bedMsg);
+    }
   }
 
   // RS485 traffic debug log: independent 1s tick, only published when
@@ -884,9 +912,10 @@ void checkTimeActions() {
 
   // Bed-occupancy open: trigger once per day, the first time every condition
   // holds. Onboard checks first; the sensor is only asked once they all pass.
+  // Allowed during the midday window too -- the open below then leaves
+  // window 3 closed, exactly like a button press.
   if (BED_OCCUPANCY_OPEN && g_bedOpenAt < 0 &&
       g_currentTime >= openTime && g_currentTime < closeTime &&
-      !middayCloseActive() &&
       millis() - lastBedPollMs >= BED_POLL_INTERVAL_MS) {
     lastBedPollMs = millis();
     if (bedEmptyLongEnough()) {
@@ -975,6 +1004,81 @@ void printMiddayTimes() {
   }
   Serial.println(msg);
   webConsole.println(msg);
+}
+
+// Ask the bed sensor for its state; keep it if the request succeeded. A
+// failed poll leaves the previous reading in place for the status output.
+void pollBedSensor() {
+  WebInfo::BedState bed;
+  const int result{WebInfo::fetchBedState(BED_OCCUPANCY_URL, BED_HTTP_TIMEOUT_MS, bed)};
+  g_bedLastResult = result;
+  if (result == WebInfo::BED_FETCH_OK) {
+    g_bed = bed;
+    g_bedHaveReading = true;
+    g_bedFailsSinceOk = 0;
+  } else {
+    g_bedFailsSinceOk++;
+  }
+}
+
+// One-line bed-sensor summary for the status output, e.g.
+//   bed: empty, last in bed 06:42:10 (2h13m ago), reading 3s old | poll ok | open pending
+static String formatDuration(int64_t secs) {
+  char buf[24];
+  if (secs < 0) secs = -secs;
+  if (secs < MINUTE) {
+    snprintf(buf, sizeof(buf), "%llds", (long long)secs);
+  } else if (secs < HOUR) {
+    snprintf(buf, sizeof(buf), "%lldm%02llds", (long long)(secs / MINUTE), (long long)(secs % MINUTE));
+  } else {
+    snprintf(buf, sizeof(buf), "%lldh%02lldm", (long long)(secs / HOUR), (long long)((secs % HOUR) / MINUTE));
+  }
+  return String(buf);
+}
+
+String bedStatusLine() {
+  String msg{"bed: "};
+  if (!g_bedHaveReading) {
+    msg += "no reading yet";
+  } else {
+    msg += g_bed.occupied ? "occupied" : "empty";
+    msg += ", last in bed ";
+    if (g_bed.lastInBed == 0) {
+      msg += "none since sensor boot";
+    } else {
+      msg += WebInfo::formatLocalTime(localSecondsOfDay(static_cast<time_t>(g_bed.lastInBed)));
+      msg += " (";
+      msg += formatDuration(static_cast<int64_t>(time(nullptr)) - g_bed.lastInBed);
+      msg += " ago)";
+    }
+    const int64_t age{bedReadingAge()};
+    msg += ", reading ";
+    msg += formatDuration(age);
+    msg += age >= 0 ? " old" : " in the future";
+    if (!bedReadingFresh()) msg += " (STALE)";
+  }
+
+  msg += " | poll ";
+  if (g_bedLastResult == 0) {
+    msg += "not yet";
+  } else if (g_bedLastResult == WebInfo::BED_FETCH_OK) {
+    msg += "ok";
+  } else {
+    msg += "failed: ";
+    msg += WebInfo::bedFetchErrorString(g_bedLastResult);
+    msg += " (";
+    msg += g_bedFailsSinceOk;
+    msg += " in a row)";
+  }
+
+  msg += " | open ";
+  if (g_bedOpenAt >= 0) {
+    msg += "triggered ";
+    msg += WebInfo::formatLocalTime(g_bedOpenAt);
+  } else {
+    msg += "pending";
+  }
+  return msg;
 }
 
 void formatTimeOfDay(uint32_t timeOfDay, char* buffer) {

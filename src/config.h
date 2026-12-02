@@ -179,14 +179,15 @@ constexpr double MIDDAY_OPEN_AZIMUTH  {175.0};  // degrees
 
 // Bed-occupancy open (rooms with bedOccupancyUrl -- the bedroom). Instead of
 // opening at a fixed time, the controller polls the bed-occupancy sensor
-// (github.com/TravisLlado/bed-occupancy) and opens all blinds once per day,
+// (github.com/TravisLlado/bed-occupancy) and opens the blinds once per day,
 // the first time all of these hold:
 //   - after the sunrise action time (sunrise + SUNRISE_ACTION_OFFSET, and
 //     never before MIN_SUNRISE_ACTION_TIME)
 //   - before the sunset action time (sunset - SUNSET_ACTION_OFFSET)
-//   - outside the midday sun-protection window
 //   - nobody in bed right now, and the bed's last 5+ minute occupancy ended
 //     more than BED_EMPTY_BEFORE_OPEN ago
+// During the midday sun-protection window it opens only windows 1 & 2, the
+// same as a button press (window 3 then opens with the midday open action).
 // The time checks run first, onboard; the sensor is only asked (every
 // BED_POLL_INTERVAL_MS) once they pass and today's open hasn't happened.
 // lastInBed 0 (nobody in bed since the sensor booted) counts as empty long

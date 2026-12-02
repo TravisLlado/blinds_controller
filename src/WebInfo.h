@@ -12,9 +12,20 @@ namespace WebInfo {
                         // 0 = none since the sensor booted
   };
 
-  // GET the sensor's /state JSON. Returns false on any network/HTTP error,
-  // a malformed body, or a null `time` (sensor clock not yet set).
-  bool fetchBedState(const char* url, uint32_t timeoutMs, BedState& out);
+  // fetchBedState() results besides HTTPClient's own (negative) errors and
+  // HTTP status codes.
+  constexpr int BED_FETCH_OK        {200};
+  constexpr int BED_FETCH_BAD_URL   {-100};
+  constexpr int BED_FETCH_BAD_BODY  {-101};  // malformed, or null `time`
+                                             // (sensor clock not yet set)
+
+  // GET the sensor's /state JSON. Returns BED_FETCH_OK and fills `out` on
+  // success; otherwise returns why it failed (see bedFetchErrorString()) and
+  // leaves `out` untouched.
+  int fetchBedState(const char* url, uint32_t timeoutMs, BedState& out);
+
+  // Human-readable form of a fetchBedState() result, for debug output.
+  String bedFetchErrorString(int result);
 
   // Fetch approximate geolocation from the device's public IP (ip-api.com).
   // Returns true on success; fills lat, lon in decimal degrees.
