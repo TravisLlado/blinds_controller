@@ -177,33 +177,28 @@ constexpr int32_t MIN_SUNRISE_ACTION_TIME{7 * HOUR};   // 7:00 AM
 constexpr double MIDDAY_CLOSE_AZIMUTH {150.0};  // degrees
 constexpr double MIDDAY_OPEN_AZIMUTH  {175.0};  // degrees
 
-// Bed-occupancy open (rooms with bedOccupancyUrl -- the bedroom). Instead of
-// opening at a fixed time, the controller polls the bed-occupancy sensor
-// (github.com/TravisLlado/bed-occupancy) and opens the blinds once per day,
-// the first time all of these hold:
-//   - after the sunrise action time (sunrise + SUNRISE_ACTION_OFFSET, and
-//     never before MIN_SUNRISE_ACTION_TIME)
-//   - before the sunset action time (sunset - SUNSET_ACTION_OFFSET)
-//   - nobody in bed right now, and the bed's last 5+ minute occupancy ended
-//     more than BED_EMPTY_BEFORE_OPEN ago
-// During the midday sun-protection window it opens only windows 1 & 2, the
-// same as a button press (window 3 then opens with the midday open action).
-// The time checks run first, onboard; the sensor is only asked (every
-// BED_POLL_INTERVAL_MS) once they pass and today's open hasn't happened.
-// lastInBed 0 (nobody in bed since the sensor booted) counts as empty long
-// enough. An unreachable sensor or stale reading means "don't open" -- the
-// blinds stay put until a good one.
-constexpr int32_t  BED_EMPTY_BEFORE_OPEN {1 * HOUR};
+// Bed-occupancy open (rooms with bedOccupancyUrl -- the bedroom). Opens the
+// blinds once per day when all of these hold:
+//   - more than SUNRISE_ACTION_OFFSET after sunrise
+//   - before the sunset close time
+//   - BED_OPEN_DELAY to BED_OPEN_DELAY + SCHEDULE_ACTION_WINDOW (60-65 min)
+//     after the bed's last 5+ minute occupancy ended, and nobody in bed now
+//   - the blinds haven't been opened yet today (by anything)
+// During the midday sun-protection window open() leaves window 3 closed.
+// The sensor (github.com/TravisLlado/bed-occupancy) is only asked, every
+// BED_POLL_INTERVAL_MS, while the onboard time checks pass. An unreachable
+// sensor or stale reading means "don't open".
+constexpr int32_t  BED_OPEN_DELAY        {1 * HOUR};
 constexpr uint32_t BED_POLL_INTERVAL_MS  {10000};
 constexpr uint32_t BED_HTTP_TIMEOUT_MS   {1500};
 // Reject a reading whose measurement time is further than this from our own
 // clock -- the sensor publishes every second, so an old one means it stalled.
 constexpr int32_t  BED_MAX_READING_AGE   {30 * SECOND};
 
-// Each scheduled action (sunrise open, sunset close, midday close/open) is
-// only actively enforced for this long after its start time -- long enough
-// to retry through brief RS485 dropouts, short enough that manual overrides
-// afterward stick instead of being immediately undone.
+// Each scheduled action (bed open, sunrise open, sunset close, midday
+// close/open) is enforced -- re-sent until every window confirms -- for
+// this long after its start time. A button press or console command during
+// the window ends the enforcement.
 constexpr int32_t SCHEDULE_ACTION_WINDOW{5 * MINUTE};
 
 // Program /////////////////////////////////////////////////////////////////////

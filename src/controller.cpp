@@ -18,6 +18,10 @@
 // Function prototypes
 void buttonAction();
 void buttonLongPressAction();
+void openBlinds();
+void closeBlinds();
+void toggleBlinds();
+void toggleWindow3();
 bool operateActuators(const uint8_t* actuatorIndices, uint8_t count, bool openBlinds);
 bool commandActuatorReliable(uint8_t actuator, uint8_t cmd, bool& outOpen);
 void queryActuators();
@@ -67,7 +71,7 @@ static const uint8_t kAllActuators[NUM_ACTUATORS]       = {0, 1, 2};
 static const uint8_t kSkipWindow3[NUM_ACTUATORS - 1] = {0, 1};
 static const uint8_t kWindow3Only[1]              = {2};
 
-// Button instance (short press = toggle all; long press = toggle third window only)
+// Button instance (short press = toggleBlinds(); long press = toggleWindow3())
 Button button(PIN_BTN, BUTTON_DEBOUNCE_MS, BUTTON_SHORT_PRESS_MS, BUTTON_LONG_PRESS_MS,
               Button::ACTIVE_LOW, buttonAction, buttonLongPressAction);
 
@@ -102,11 +106,18 @@ int32_t g_middayOpen {0};
 bool    g_middayValid{false};
 
 // Bed-occupancy open (rooms with BED_OCCUPANCY_OPEN) -- see config.h.
-// g_bedOpenAt is the local time of day today's open was triggered (-1 = not
-// yet); the open is then enforced for SCHEDULE_ACTION_WINDOW like the other
-// scheduled actions. Reset by the daily refresh.
+// g_bedOpenAt is the local time of day today's bed open fired (-1 = not
+// yet); it's then enforced for SCHEDULE_ACTION_WINDOW like the other
+// scheduled actions. g_openedToday is set by any openBlinds() -- scheduled,
+// button or console. Both reset by the daily refresh.
 int32_t  g_bedOpenAt   {-1};
+bool     g_openedToday {false};
 uint32_t lastBedPollMs {0};
+
+// Local time of day of the last manual control (button or console), -1 =
+// none today. A scheduled action stops being enforced once someone manually
+// controls the blinds during its window. Reset by the daily refresh.
+int32_t  g_manualAt    {-1};
 
 // Last good bed-sensor reading, the result of the most recent poll, and how
 // many polls have failed since the last good one. The open decision only
@@ -146,17 +157,16 @@ static bool bedReadingFresh() {
   return age <= BED_MAX_READING_AGE && age >= -BED_MAX_READING_AGE;
 }
 
-// Asks the bed sensor (network) whether nobody's in bed now and the last 5+
-// minute occupancy ended more than BED_EMPTY_BEFORE_OPEN ago -- or there's
-// been none since the sensor booted (lastInBed 0). No response or a stale
-// reading counts as "no". A sensor reboot under a sleeper also reads 0, but
-// the occupied-now check still blocks that.
-static bool bedEmptyLongEnough() {
+// Asks the bed sensor (network) whether we're BED_OPEN_DELAY to
+// BED_OPEN_DELAY + SCHEDULE_ACTION_WINDOW after the end of the last 5+ minute
+// bed occupancy, with nobody in bed right now. No response, a stale reading,
+// or no occupancy since the sensor booted (lastInBed 0) all count as "no".
+static bool bedOpenWindowNow() {
   pollBedSensor();
   if (g_bedLastResult != WebInfo::BED_FETCH_OK || !bedReadingFresh()) return false;
-  const int64_t nowUtc{static_cast<int64_t>(time(nullptr))};
-  return !g_bed.occupied &&
-         (g_bed.lastInBed == 0 || nowUtc - g_bed.lastInBed > BED_EMPTY_BEFORE_OPEN);
+  if (g_bed.occupied || g_bed.lastInBed == 0) return false;
+  const int64_t sinceBed{static_cast<int64_t>(time(nullptr)) - g_bed.lastInBed};
+  return sinceBed >= BED_OPEN_DELAY && sinceBed < BED_OPEN_DELAY + SCHEDULE_ACTION_WINDOW;
 }
 
 // ============================================================================
@@ -283,6 +293,10 @@ void handleCommand(String cmd) {
     }
   }
 
+  if (baseCmd == "open" || baseCmd == "close" || baseCmd == "half") {
+    g_manualAt = g_currentTime;
+  }
+
   if (baseCmd == "open" || baseCmd == "close") {
     const bool opening = (baseCmd == "open");
     if (targetActuator > 0) {
@@ -292,8 +306,8 @@ void handleCommand(String cmd) {
         webConsole.printf("Window %s did not confirm.\n", actuatorNames[targetActuator - 1]);
       }
     } else {
-      webConsole.printf("%s all blinds...\n", opening ? "Opening" : "Closing");
-      operateActuators(kAllActuators, NUM_ACTUATORS, opening);
+      webConsole.printf("%s blinds...\n", opening ? "Opening" : "Closing");
+      if (opening) openBlinds(); else closeBlinds();
     }
   } else if (baseCmd == "half") {
     uint8_t actuator = targetActuator > 0 ? targetActuator : 3;
@@ -327,12 +341,25 @@ void handleCommand(String cmd) {
 // Button callbacks
 // ============================================================================
 
-// Button callback - short press: toggle all blinds (any open -> close all,
-// all closed -> open all).
-void buttonAction() {
-  Serial.println("Controller: Manual button pressed");
-  queryActuators();
+// open(): all three -- except during the midday sun-protection window, when
+// window 3 stays closed and only 1 & 2 open.
+void openBlinds() {
+  g_openedToday = true;
+  if (middayCloseActive()) {
+    operateActuators(kSkipWindow3, NUM_ACTUATORS - 1, true);
+  } else {
+    operateActuators(kAllActuators, NUM_ACTUATORS, true);
+  }
+}
 
+// close(): all three.
+void closeBlinds() {
+  operateActuators(kAllActuators, NUM_ACTUATORS, false);
+}
+
+// toggle(): any window open -> close(); all closed -> open().
+void toggleBlinds() {
+  queryActuators();
   bool anyOpen = false;
   bool anyValid = false;
   for (int i = 0; i < NUM_ACTUATORS; i++) {
@@ -345,46 +372,34 @@ void buttonAction() {
     Serial.println("Controller: Cannot operate - no actuators responding");
     return;
   }
-
-  const bool openTarget = !anyOpen;
-
-  // Sun protection: leave window 3 closed during the midday window.
-  // (Long press still lets the user force it open.)
-  if (openTarget && middayCloseActive()) {
-    Serial.println("Controller: Midday window active - leaving window 3 closed");
-    operateActuators(kSkipWindow3, NUM_ACTUATORS - 1, openTarget);
-  } else {
-    Serial.printf("Controller: %s all\r\n", openTarget ? "Opening" : "Closing");
-    operateActuators(kAllActuators, NUM_ACTUATORS, openTarget);
-  }
+  Serial.printf("Controller: %s\r\n", anyOpen ? "Closing" : "Opening");
+  if (anyOpen) closeBlinds(); else openBlinds();
 }
 
-// Button callback - long press: cycle through window states
-// All closed -> open 1 & 2; All open -> close 3; 1 & 2 open, 3 closed -> open 3
-void buttonLongPressAction() {
+// toggle_window_3(): flip window 3, whatever the time.
+void toggleWindow3() {
   queryActuators();
-
-  if (!actuatorStateValid[0] || !actuatorStateValid[1] || !actuatorStateValid[2]) {
-    Serial.println("Controller: Long press - not all actuators responding");
+  if (!actuatorStateValid[2]) {
+    Serial.println("Controller: Window 3 not responding");
     return;
   }
+  const bool target{!actuatorStates[2]};
+  Serial.printf("Controller: %s window 3\r\n", target ? "Opening" : "Closing");
+  operateActuators(kWindow3Only, 1, target);
+}
 
-  const bool open1{actuatorStates[0]};
-  const bool open2{actuatorStates[1]};
-  const bool open3{actuatorStates[2]};
+// Button callbacks. Manual control ends enforcement of any scheduled action
+// in progress, so the schedule never fights the button.
+void buttonAction() {
+  Serial.println("Controller: Button short press");
+  g_manualAt = g_currentTime;
+  toggleBlinds();
+}
 
-  if (!open1 && !open2 && !open3) {
-    Serial.println("Controller: Long press - all closed, opening 1 & 2");
-    operateActuators(kSkipWindow3, NUM_ACTUATORS - 1, true);
-  } else if (open1 && open2 && open3) {
-    Serial.println("Controller: Long press - all open, closing 3");
-    operateActuators(kWindow3Only, 1, false);
-  } else if (open1 && open2 && !open3) {
-    Serial.println("Controller: Long press - 1 & 2 open, opening 3");
-    operateActuators(kWindow3Only, 1, true);
-  } else {
-    Serial.println("Controller: Long press - mixed state, no action");
-  }
+void buttonLongPressAction() {
+  Serial.println("Controller: Button long press");
+  g_manualAt = g_currentTime;
+  toggleWindow3();
 }
 
 // ============================================================================
@@ -525,7 +540,10 @@ void loop() {
         Serial.println("NTP sync failed, using onboard clock.");
       }
       calculateSunSchedule();
-      g_bedOpenAt = -1;  // new day: bed-occupancy open can trigger again
+      // New day: scheduled opens can fire again
+      g_bedOpenAt   = -1;
+      g_openedToday = false;
+      g_manualAt    = -1;
     }
 
     // Drive blinds toward wherever they should currently be
@@ -884,74 +902,69 @@ static inline bool inActionWindow(int32_t startTime) {
          g_currentTime < startTime + SCHEDULE_ACTION_WINDOW;
 }
 
-// Drives the blinds toward their scheduled state, purely as a function of
-// time of day. No done-flags, no retry timers: each scheduled action is
-// enforced only during its SCHEDULE_ACTION_WINDOW, and operateActuators()
-// only sends a command when the actuator's last-known state doesn't already
-// match -- so actuators that miss a command (e.g. brief RS485 dropout) are
-// retried every call until the window ends, and outside the windows manual
-// overrides are left alone.
+// A scheduled action is enforced -- re-sent every tick until every
+// window confirms its target -- for SCHEDULE_ACTION_WINDOW after it starts,
+// unless someone manually controls the blinds during that time.
+static bool actionDue(int32_t startTime) {
+  if (startTime < 0 || !inActionWindow(startTime)) return false;
+  const bool manualSinceStart{g_manualAt >= startTime && g_manualAt <= g_currentTime};
+  return !manualSinceStart;
+}
+
+// The whole scheduler. Every action only acts inside its own 5-minute window,
+// so a reboot outside those windows never moves anything.
+//   1. Bed open (bedroom): more than 30 min after sunrise, 60-65 min after
+//      getting out of bed, nobody in bed now, before the sunset close, and
+//      not opened yet today -> open()
+//   2. Midday close: 0-5 min after the sun reaches MIDDAY_CLOSE_AZIMUTH
+//      -> close window 3
+//   3. Midday open: 0-5 min after the sun reaches MIDDAY_OPEN_AZIMUTH, with
+//      windows 1 & 2 open -> open window 3
+//   4. Sunset close: 30-25 min before sunset -> close()
+// Rooms with AUTO_OPEN (living room, demo) also open() 30-35 min after
+// sunrise (never before MIN_SUNRISE_ACTION_TIME).
 void checkTimeActions() {
-  // Only proceed if we have valid sunrise/sunset data
-  if (g_sunrise == 0 || g_sunset == 0 || g_currentTime == 0) {
-    return;  // Don't spam warnings - just skip silently
-  }
+  if (g_sunrise == 0 || g_sunset == 0 || g_currentTime == 0) return;
 
-  int32_t openTime{sunriseActionTimeClamped()};
-  if (openTime < 0) openTime = 0;
-  if (openTime >= DAY) openTime = DAY - 1;
+  const int32_t closeTime{g_sunset - SUNSET_ACTION_OFFSET};
+  const int32_t autoOpenTime{sunriseActionTimeClamped()};
 
-  int32_t closeTime{g_sunset - SUNSET_ACTION_OFFSET};
-  if (closeTime < 0) closeTime = 0;
-  if (closeTime >= DAY) closeTime = DAY - 1;
+  // LED on during the day (between the morning open and evening close times)
+  digitalWrite(LED_PIN, (g_currentTime >= autoOpenTime && g_currentTime < closeTime)
+                          ? LED_ON : LED_OFF);
 
-  const bool shouldBeOpen{g_currentTime >= openTime && g_currentTime < closeTime};
-
-  // LED indicates scheduled state: ON = blinds should be open
-  digitalWrite(LED_PIN, shouldBeOpen ? LED_ON : LED_OFF);
-
-  // Bed-occupancy open: trigger once per day, the first time every condition
-  // holds. Onboard checks first; the sensor is only asked once they all pass.
-  // Allowed during the midday window too -- the open below then leaves
-  // window 3 closed, exactly like a button press.
-  if (BED_OCCUPANCY_OPEN && g_bedOpenAt < 0 &&
-      g_currentTime >= openTime && g_currentTime < closeTime &&
+  // 1. Bed open. The bed sensor is only asked (every BED_POLL_INTERVAL_MS)
+  //    while the onboard conditions hold.
+  if (BED_OCCUPANCY_OPEN && !g_openedToday &&
+      g_currentTime - g_sunrise > SUNRISE_ACTION_OFFSET &&
+      g_currentTime < closeTime &&
       millis() - lastBedPollMs >= BED_POLL_INTERVAL_MS) {
     lastBedPollMs = millis();
-    if (bedEmptyLongEnough()) {
+    if (bedOpenWindowNow()) {
       g_bedOpenAt = g_currentTime;
-      Serial.println("Bed empty long enough -- opening blinds");
-      webConsole.println("Bed empty long enough -- opening blinds");
+      Serial.println("Out of bed an hour -- opening blinds");
+      webConsole.println("Out of bed an hour -- opening blinds");
     }
   }
-  const bool bedOpenDue{g_bedOpenAt >= 0 && inActionWindow(g_bedOpenAt)};
+  if (actionDue(g_bedOpenAt)) openBlinds();
 
-  if ((AUTO_OPEN && inActionWindow(openTime)) || bedOpenDue) {
-    // Sun protection: don't open window 3 during the midday window.
-    if (middayCloseActive()) {
-      operateActuators(kSkipWindow3, NUM_ACTUATORS - 1, true);
-    } else {
-      operateActuators(kAllActuators, NUM_ACTUATORS, true);
-    }
-  } else if (inActionWindow(closeTime)) {
-    // Blinds always auto-close at the scheduled time regardless of AUTO_OPEN
-    // -- only automatic opening is gated per-room.
-    operateActuators(kAllActuators, NUM_ACTUATORS, false);
-  }
+  // Fixed morning open (rooms with AUTO_OPEN)
+  if (AUTO_OPEN && actionDue(autoOpenTime)) openBlinds();
 
-  // Sun protection: window 3 gets direct sun while the sun is
-  // between MIDDAY_CLOSE_AZIMUTH and MIDDAY_OPEN_AZIMUTH, so it closes when
-  // the sun reaches the first and reopens at the second, once 1 & 2 are
-  // confirmed open.
+  // 2 & 3. Midday window 3
   if (MIDDAY_SUN_PROTECT && g_middayValid) {
-    if (inActionWindow(g_middayClose)) {
+    if (actionDue(g_middayClose)) {
       operateActuators(kWindow3Only, 1, false);
-    } else if (inActionWindow(g_middayOpen) &&
-               actuatorStateValid[0] && actuatorStateValid[1] &&
-               actuatorStates[0] && actuatorStates[1]) {
+    }
+    if (actionDue(g_middayOpen) &&
+        actuatorStateValid[0] && actuatorStateValid[1] &&
+        actuatorStates[0] && actuatorStates[1]) {
       operateActuators(kWindow3Only, 1, true);
     }
   }
+
+  // 4. Sunset close
+  if (actionDue(closeTime)) closeBlinds();
 }
 
 void printTimes() {
@@ -1071,12 +1084,14 @@ String bedStatusLine() {
     msg += " in a row)";
   }
 
-  msg += " | open ";
+  msg += " | bed open ";
   if (g_bedOpenAt >= 0) {
-    msg += "triggered ";
+    msg += "fired ";
     msg += WebInfo::formatLocalTime(g_bedOpenAt);
+  } else if (g_openedToday) {
+    msg += "not needed (already opened today)";
   } else {
-    msg += "pending";
+    msg += "waiting";
   }
   return msg;
 }
