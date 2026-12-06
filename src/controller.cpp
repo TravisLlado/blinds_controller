@@ -8,6 +8,7 @@
 #include <ESPmDNS.h>
 #include <ESPAsyncWebServer.h>
 #include <WebConsole.h>
+#include <Preferences.h>
 #include <time.h>
 #include "config.h"
 #include "credentials.h"
@@ -119,6 +120,19 @@ uint32_t lastBedPollMs {0};
 // controls the blinds during its window. Reset by the daily refresh.
 int32_t  g_manualAt    {-1};
 
+// Console overrides of the scheduler, saved in flash (NVS) so a power cut
+// doesn't quietly undo them.
+//   g_autoDisabled   -- `disable`: no scheduled motion at all until `enable`.
+//   g_cancelOpenDate -- `cancel_next_open`: scheduled opens are skipped until
+//                       CANCEL_OPEN_UNTIL on this local date (YYYYMMDD);
+//                       0 = none.
+Preferences prefs;
+static const char* kPrefsNamespace   {"schedule"};
+static const char* kPrefAutoDisabled {"disabled"};
+static const char* kPrefCancelDate   {"cancelDate"};
+bool    g_autoDisabled  {false};
+int32_t g_cancelOpenDate{0};
+
 // Last good bed-sensor reading, the result of the most recent poll, and how
 // many polls have failed since the last good one. The open decision only
 // uses a reading from the poll that just succeeded; these are kept around
@@ -155,6 +169,45 @@ static bool bedReadingFresh() {
   if (!g_bedHaveReading) return false;
   const int64_t age{bedReadingAge()};
   return age <= BED_MAX_READING_AGE && age >= -BED_MAX_READING_AGE;
+}
+
+// Local calendar date `daysAhead` days from now, as YYYYMMDD.
+static int32_t localDateKey(int daysAhead = 0) {
+  const time_t now{time(nullptr)};
+  struct tm lt;
+  localtime_r(&now, &lt);
+  lt.tm_mday += daysAhead;
+  lt.tm_hour  = 12;  // midday, so a DST change can't shift the date
+  lt.tm_isdst = -1;
+  mktime(&lt);       // normalize month/year rollover
+  return (lt.tm_year + 1900) * 10000 + (lt.tm_mon + 1) * 100 + lt.tm_mday;
+}
+
+static String formatDateKey(int32_t key) {
+  char buf[12];
+  snprintf(buf, sizeof(buf), "%04ld-%02ld-%02ld", (long)(key / 10000),
+           (long)(key / 100 % 100), (long)(key % 100));
+  return String(buf);
+}
+
+// True while a `cancel_next_open` is in force: before CANCEL_OPEN_UNTIL on
+// its date (it's never set more than a day ahead).
+static bool openCanceled() {
+  if (g_cancelOpenDate == 0) return false;
+  const int32_t today{localDateKey(0)};
+  return today < g_cancelOpenDate ||
+         (today == g_cancelOpenDate && g_currentTime < CANCEL_OPEN_UNTIL);
+}
+
+// True while rule 1 could still fire today, so the bed sensor is being
+// polled: more than SUNRISE_ACTION_OFFSET after sunrise, before the sunset
+// close, and not opened yet today. Outside this, polling is paused. Also
+// paused while automation is disabled or today's open is canceled.
+static bool bedPollingActive() {
+  return BED_OCCUPANCY_OPEN && !g_openedToday &&
+         !g_autoDisabled && !openCanceled() &&
+         g_currentTime - g_sunrise > SUNRISE_ACTION_OFFSET &&
+         g_currentTime < g_sunset - SUNSET_ACTION_OFFSET;
 }
 
 // Asks the bed sensor (network) whether we're BED_OPEN_DELAY to
@@ -267,6 +320,79 @@ void runPendingCommand() {
   if (have) handleCommand(String(line));
 }
 
+// Restore the console overrides saved by `disable` / `cancel_next_open`.
+static void loadScheduleOverrides() {
+  prefs.begin(kPrefsNamespace, true);
+  g_autoDisabled   = prefs.getBool(kPrefAutoDisabled, false);
+  g_cancelOpenDate = prefs.getInt(kPrefCancelDate, 0);
+  prefs.end();
+}
+
+static void saveScheduleOverrides() {
+  prefs.begin(kPrefsNamespace, false);
+  prefs.putBool(kPrefAutoDisabled, g_autoDisabled);
+  prefs.putInt(kPrefCancelDate, g_cancelOpenDate);
+  prefs.end();
+}
+
+// Scheduler override state for the status output; empty when none is set.
+static String scheduleOverrideStatus() {
+  if (g_autoDisabled) return String("AUTO DISABLED (type 'enable' to resume)");
+  if (openCanceled()) {
+    return String("opens canceled until ") + WebInfo::formatLocalTime(CANCEL_OPEN_UNTIL) +
+           " " + formatDateKey(g_cancelOpenDate);
+  }
+  return String();
+}
+
+// cancel_next_open: skip scheduled opens from now until CANCEL_OPEN_UNTIL --
+// today's if typed before it, otherwise tomorrow's. Closes and the midday
+// moves still run (the midday open only reopens window 3 when windows 1 & 2
+// are open anyway).
+static void cancelNextOpen() {
+  const bool today{g_currentTime < CANCEL_OPEN_UNTIL};
+  g_cancelOpenDate = localDateKey(today ? 0 : 1);
+  saveScheduleOverrides();
+  webConsole.printf("Scheduled opens canceled until %s %s (%s).\n",
+                    WebInfo::formatLocalTime(CANCEL_OPEN_UNTIL).c_str(),
+                    today ? "today" : "tomorrow",
+                    formatDateKey(g_cancelOpenDate).c_str());
+  if (g_autoDisabled) {
+    webConsole.println("Note: automation is disabled; nothing will move until 'enable'.");
+  }
+}
+
+// restore_next_open: undo cancel_next_open. Counts as a manual control, so an
+// open whose window is in progress right now isn't started -- the schedule
+// resumes from its next action.
+static void restoreNextOpen() {
+  if (!openCanceled()) {
+    webConsole.println("No open is canceled.");
+    return;
+  }
+  g_cancelOpenDate = 0;
+  g_manualAt = g_currentTime;
+  saveScheduleOverrides();
+  webConsole.println("Scheduled opens restored.");
+}
+
+// disable: stop every scheduled motion, leaving the blinds where they are.
+// The button and console open/close/half still work.
+static void disableAutomation() {
+  g_autoDisabled = true;
+  saveScheduleOverrides();
+  webConsole.println("Automatic motion disabled until 'enable'. Blinds left as they are.");
+}
+
+// enable: resume the schedule from its next action. Counts as a manual
+// control, so an action whose window is open right now isn't enforced.
+static void enableAutomation() {
+  g_autoDisabled = false;
+  g_manualAt = g_currentTime;
+  saveScheduleOverrides();
+  webConsole.println("Automatic motion enabled; resuming from the next scheduled action.");
+}
+
 void handleCommand(String cmd) {
   cmd.trim();
   cmd.toLowerCase();
@@ -314,6 +440,19 @@ void handleCommand(String cmd) {
     webConsole.printf("Closing window %s halfway...\n", actuatorNames[actuator - 1]);
     sendConfigRetried(actuator, kActuatorConfig);
     sendCommand(actuator, CMD_CLOSE_HALF);
+  } else if (baseCmd == "cancel_next_open" || baseCmd == "restore_next_open" ||
+             baseCmd == "disable" || baseCmd == "enable") {
+    if (targetActuator > 0) {
+      webConsole.printf("'%s' applies to the whole room; no window flag.\n", baseCmd.c_str());
+    } else if (baseCmd == "cancel_next_open") {
+      cancelNextOpen();
+    } else if (baseCmd == "restore_next_open") {
+      restoreNextOpen();
+    } else if (baseCmd == "disable") {
+      disableAutomation();
+    } else {
+      enableAutomation();
+    }
   } else if (baseCmd == "status") {
     webConsole.print("Blinds=[");
     for (int i = 0; i < NUM_ACTUATORS; i++) {
@@ -328,10 +467,16 @@ void handleCommand(String cmd) {
     webConsole.printf("Location %.*f, %.*f (from IP)\n", GEO_COORD_DECIMALS, geoLat,
                       GEO_COORD_DECIMALS, geoLon);
     printTimes();
+    const String overrides{scheduleOverrideStatus()};
+    webConsole.println(String("Schedule: ") +
+                       (overrides.length() ? overrides : String("normal")));
   } else if (baseCmd == "help" || baseCmd == "?") {
     webConsole.println("Commands: open, close, half, status, help");
     webConsole.println("Add --one, --two, --three for individual windows.");
     webConsole.println("Example: open --two");
+    webConsole.println("Schedule: cancel_next_open (no scheduled opens until noon),");
+    webConsole.println("  restore_next_open (undo it),");
+    webConsole.println("  disable (no automatic motion until enable), enable");
   } else if (baseCmd.length() > 0) {
     webConsole.println("Unknown command. Type 'help' for commands.");
   }
@@ -475,7 +620,10 @@ void setup() {
       lastDailyRefreshDay = timeinfo.tm_mday;
     }
   }
-  Serial.println("Automatic scheduling based on onboard sun calculations active.");
+  loadScheduleOverrides();
+  Serial.println(g_autoDisabled
+    ? "Automatic scheduling DISABLED (console 'enable' to resume)."
+    : "Automatic scheduling based on onboard sun calculations active.");
 
   webConsole.begin(server, "/", onConsoleLine);
   server.begin();
@@ -484,6 +632,10 @@ void setup() {
   webConsole.println(String("URL: http://") + MDNS_HOSTNAME + ".local/");
   webConsole.println("Alt: http://" + WiFi.localIP().toString() + "/");
   webConsole.println("Commands: open, close, half, status, help");
+  {
+    const String overrides{scheduleOverrideStatus()};
+    if (overrides.length()) webConsole.println(String("Schedule: ") + overrides);
+  }
   printMiddayTimes();
 
   Serial.println("Ready. Manual button control available.");
@@ -599,6 +751,12 @@ void loop() {
       if (i < (NUM_ACTUATORS - 1)) msg += ",";
     }
     msg += "]";
+
+    const String overrides{scheduleOverrideStatus()};
+    if (overrides.length()) {
+      msg += " | ";
+      msg += overrides;
+    }
 
     Serial.println(msg);
     webConsole.println(msg);
@@ -923,6 +1081,8 @@ static bool actionDue(int32_t startTime) {
 //   4. Sunset close: 30-25 min before sunset -> close()
 // Rooms with AUTO_OPEN (living room, demo) also open() 30-35 min after
 // sunrise (never before MIN_SUNRISE_ACTION_TIME).
+// Console overrides: `disable` skips all of the above; `cancel_next_open`
+// skips the opens (1 and AUTO_OPEN) until CANCEL_OPEN_UNTIL on its date.
 void checkTimeActions() {
   if (g_sunrise == 0 || g_sunset == 0 || g_currentTime == 0) return;
 
@@ -933,11 +1093,12 @@ void checkTimeActions() {
   digitalWrite(LED_PIN, (g_currentTime >= autoOpenTime && g_currentTime < closeTime)
                           ? LED_ON : LED_OFF);
 
+  if (g_autoDisabled) return;
+  const bool opensCanceled{openCanceled()};
+
   // 1. Bed open. The bed sensor is only asked (every BED_POLL_INTERVAL_MS)
   //    while the onboard conditions hold.
-  if (BED_OCCUPANCY_OPEN && !g_openedToday &&
-      g_currentTime - g_sunrise > SUNRISE_ACTION_OFFSET &&
-      g_currentTime < closeTime &&
+  if (bedPollingActive() &&
       millis() - lastBedPollMs >= BED_POLL_INTERVAL_MS) {
     lastBedPollMs = millis();
     if (bedOpenWindowNow()) {
@@ -946,10 +1107,10 @@ void checkTimeActions() {
       webConsole.println("Out of bed an hour -- opening blinds");
     }
   }
-  if (actionDue(g_bedOpenAt)) openBlinds();
+  if (!opensCanceled && actionDue(g_bedOpenAt)) openBlinds();
 
   // Fixed morning open (rooms with AUTO_OPEN)
-  if (AUTO_OPEN && actionDue(autoOpenTime)) openBlinds();
+  if (AUTO_OPEN && !opensCanceled && actionDue(autoOpenTime)) openBlinds();
 
   // 2 & 3. Midday window 3
   if (MIDDAY_SUN_PROTECT && g_middayValid) {
@@ -1068,7 +1229,11 @@ String bedStatusLine() {
     msg += ", reading ";
     msg += formatDuration(age);
     msg += age >= 0 ? " old" : " in the future";
-    if (!bedReadingFresh()) msg += " (STALE)";
+    if (!bedPollingActive()) {
+      msg += " (polling paused)";
+    } else if (!bedReadingFresh()) {
+      msg += " (STALE)";
+    }
   }
 
   msg += " | poll ";
@@ -1088,6 +1253,10 @@ String bedStatusLine() {
   if (g_bedOpenAt >= 0) {
     msg += "fired ";
     msg += WebInfo::formatLocalTime(g_bedOpenAt);
+  } else if (g_autoDisabled) {
+    msg += "off (automation disabled)";
+  } else if (openCanceled()) {
+    msg += "canceled";
   } else if (g_openedToday) {
     msg += "not needed (already opened today)";
   } else {

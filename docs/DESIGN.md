@@ -214,7 +214,9 @@ every button action, and after every successful move.
 | Console `open` / `close` | `openBlinds()` / `closeBlinds()` |
 | Console `open --one` (etc.) | that one window, ignoring the midday rule |
 | Console `half [--n]` | close window n (default 3) halfway, fire-and-forget |
-| Console `status` | window states, location, today's times |
+| Console `status` | window states, location, today's times, schedule overrides |
+| Console `cancel_next_open` / `restore_next_open` | skip scheduled opens until the next noon / undo that (see 5.4) |
+| Console `disable` / `enable` | stop / resume all scheduled motion (see 5.4) |
 
 Button presses and the console's `open`/`close`/`half` record the time in
 `g_manualAt`, which stops any scheduled action that's in progress (see 5.2).
@@ -297,6 +299,28 @@ gantt
 
 All of these live in RAM. After a reboot they're empty, which is safe
 because no rule acts outside its 5-minute window.
+
+### 5.4 Console overrides
+
+| Variable | Meaning | Set by | Cleared by |
+|---|---|---|---|
+| `g_autoDisabled` | `checkTimeActions()` does nothing (no opens, closes, midday moves or bed polling); blinds stay where they are | `disable` | `enable` |
+| `g_cancelOpenDate` | rule 1 and 1′ don't fire until noon on this local date (YYYYMMDD) | `cancel_next_open` | `restore_next_open`, or noon on that date |
+
+`cancel_next_open` cancels scheduled opens from when it's typed until
+`CANCEL_OPEN_UNTIL` (noon): typed before noon it covers this morning, typed
+after noon it covers tomorrow morning (the usual case: type it the evening
+before). Closes and the midday moves still run; rule 3 won't reopen window 3
+because windows 1 & 2 stay closed. A bed open that would come after noon
+isn't canceled.
+
+`enable` and `restore_next_open` also set `g_manualAt`, so an action whose
+window is open at that moment isn't enforced; the schedule picks up from its next action.
+
+Both are saved in flash (NVS, `Preferences` namespace `schedule`), so they
+survive a reboot or power cut. The button and the console's
+`open`/`close`/`half` work regardless. The status line shows whichever
+override is set.
 
 ---
 

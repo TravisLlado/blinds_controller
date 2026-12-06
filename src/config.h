@@ -164,6 +164,10 @@ constexpr int32_t SUNSET_ACTION_OFFSET{30 * MINUTE};   // 30 minutes before suns
 // even if sunrise + offset is earlier (matters in summer at high latitudes).
 constexpr int32_t MIN_SUNRISE_ACTION_TIME{7 * HOUR};   // 7:00 AM
 
+// Console `cancel_next_open` cancels scheduled opens from when it's typed until
+// this time of day: today's if typed before it, tomorrow's if typed after.
+constexpr int32_t CANCEL_OPEN_UNTIL{12 * HOUR};        // noon
+
 // Midday sun-protection window (rooms with middaySunProtect -- the bedroom,
 // plus the demo board for testing): window 3 stays closed while the sun is in
 // the part of the sky that shines on the desk, even when 1 & 2 are opened
