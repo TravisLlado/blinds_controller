@@ -200,26 +200,27 @@ static bool openCanceled() {
 }
 
 // True while rule 1 could still fire today, so the bed sensor is being
-// polled: more than SUNRISE_ACTION_OFFSET after sunrise, before the sunset
-// close, and not opened yet today. Outside this, polling is paused. Also
-// paused while automation is disabled or today's open is canceled.
+// polled: rule 1 hasn't fired today, the blinds haven't been opened today,
+// more than SUNRISE_ACTION_OFFSET after sunrise, and before the sunset close.
+// Outside this, polling is paused. Also paused while automation is disabled
+// or today's open is canceled.
 static bool bedPollingActive() {
-  return BED_OCCUPANCY_OPEN && !g_openedToday &&
+  return BED_OCCUPANCY_OPEN && g_bedOpenAt < 0 && !g_openedToday &&
          !g_autoDisabled && !openCanceled() &&
          g_currentTime - g_sunrise > SUNRISE_ACTION_OFFSET &&
          g_currentTime < g_sunset - SUNSET_ACTION_OFFSET;
 }
 
-// Asks the bed sensor (network) whether we're BED_OPEN_DELAY to
-// BED_OPEN_DELAY + SCHEDULE_ACTION_WINDOW after the end of the last 5+ minute
-// bed occupancy, with nobody in bed right now. No response, a stale reading,
-// or no occupancy since the sensor booted (lastInBed 0) all count as "no".
-static bool bedOpenWindowNow() {
+// Asks the bed sensor (network) whether nobody is in bed and the last 5+
+// minute bed occupancy ended at least BED_OPEN_DELAY ago. No response, a
+// stale reading, or no occupancy since the sensor booted (lastInBed 0) all
+// count as "no".
+static bool outOfBedLongEnough() {
   pollBedSensor();
   if (g_bedLastResult != WebInfo::BED_FETCH_OK || !bedReadingFresh()) return false;
   if (g_bed.occupied || g_bed.lastInBed == 0) return false;
   const int64_t sinceBed{static_cast<int64_t>(time(nullptr)) - g_bed.lastInBed};
-  return sinceBed >= BED_OPEN_DELAY && sinceBed < BED_OPEN_DELAY + SCHEDULE_ACTION_WINDOW;
+  return sinceBed >= BED_OPEN_DELAY;
 }
 
 // ============================================================================
@@ -1071,9 +1072,10 @@ static bool actionDue(int32_t startTime) {
 
 // The whole scheduler. Every action only acts inside its own 5-minute window,
 // so a reboot outside those windows never moves anything.
-//   1. Bed open (bedroom): more than 30 min after sunrise, 60-65 min after
-//      getting out of bed, nobody in bed now, before the sunset close, and
-//      not opened yet today -> open()
+//   1. Bed open (bedroom), at most once per day: the first time it's more
+//      than 30 min after sunrise, at least 60 min after getting out of bed,
+//      nobody in bed now, before the sunset close, and not opened yet today
+//      -> open() for 5 min
 //   2. Midday close: 0-5 min after the sun reaches MIDDAY_CLOSE_AZIMUTH
 //      -> close window 3
 //   3. Midday open: 0-5 min after the sun reaches MIDDAY_OPEN_AZIMUTH, with
@@ -1097,11 +1099,12 @@ void checkTimeActions() {
   const bool opensCanceled{openCanceled()};
 
   // 1. Bed open. The bed sensor is only asked (every BED_POLL_INTERVAL_MS)
-  //    while the onboard conditions hold.
+  //    while the onboard conditions hold. Setting g_bedOpenAt fires it once;
+  //    actionDue() then enforces the open for SCHEDULE_ACTION_WINDOW.
   if (bedPollingActive() &&
       millis() - lastBedPollMs >= BED_POLL_INTERVAL_MS) {
     lastBedPollMs = millis();
-    if (bedOpenWindowNow()) {
+    if (outOfBedLongEnough()) {
       g_bedOpenAt = g_currentTime;
       Serial.println("Out of bed an hour -- opening blinds");
       webConsole.println("Out of bed an hour -- opening blinds");

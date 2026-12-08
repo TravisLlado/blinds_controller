@@ -182,12 +182,13 @@ constexpr double MIDDAY_CLOSE_AZIMUTH {150.0};  // degrees
 constexpr double MIDDAY_OPEN_AZIMUTH  {175.0};  // degrees
 
 // Bed-occupancy open (rooms with bedOccupancyUrl -- the bedroom). Opens the
-// blinds once per day when all of these hold:
+// blinds at most once per day, the first time all of these hold:
 //   - more than SUNRISE_ACTION_OFFSET after sunrise
 //   - before the sunset close time
-//   - BED_OPEN_DELAY to BED_OPEN_DELAY + SCHEDULE_ACTION_WINDOW (60-65 min)
-//     after the bed's last 5+ minute occupancy ended, and nobody in bed now
+//   - at least BED_OPEN_DELAY after the bed's last 5+ minute occupancy
+//     ended, and nobody in bed now
 //   - the blinds haven't been opened yet today (by anything)
+// The open is then enforced for SCHEDULE_ACTION_WINDOW, like other actions.
 // During the midday sun-protection window open() leaves window 3 closed.
 // The sensor (github.com/TravisLlado/bed-occupancy) is only asked, every
 // BED_POLL_INTERVAL_MS, while the onboard time checks pass. An unreachable

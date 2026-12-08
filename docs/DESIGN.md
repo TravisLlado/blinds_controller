@@ -171,7 +171,7 @@ flowchart LR
   toggleWindow3 --> queryActuators
   toggleWindow3 --> operateActuators
 
-  checkTimeActions --> bedOpenWindowNow --> pollBedSensor --> fetchBedState["WebInfo::fetchBedState"]
+  checkTimeActions --> outOfBedLongEnough --> pollBedSensor --> fetchBedState["WebInfo::fetchBedState"]
   checkTimeActions --> actionDue --> inActionWindow
   checkTimeActions --> openBlinds
   checkTimeActions --> closeBlinds
@@ -238,7 +238,7 @@ window.
 
 | # | When (local time of day) | Action | Rooms |
 |---|---|---|---|
-| 1 | more than 30 min after sunrise, **and** 60–65 min after the bed's last occupancy ended, **and** nobody in bed now, **and** before the sunset close, **and** not opened yet today | `openBlinds()` | bedroom |
+| 1 | once per day, 5 min starting the first time it's more than 30 min after sunrise, **and** at least 60 min after the bed's last occupancy ended, **and** nobody in bed now, **and** before the sunset close, **and** not opened yet today | `openBlinds()` | bedroom |
 | 1′ | 30–35 min after sunrise (not before 7:00) | `openBlinds()` | living room, demo |
 | 2 | 0–5 min after the sun reaches azimuth 150° | close window 3 | bedroom, demo |
 | 3 | 0–5 min after the sun reaches azimuth 175°, **and** windows 1 & 2 open | open window 3 | bedroom, demo |
@@ -248,7 +248,8 @@ Between 150° and 175° (`middayCloseActive()`), `openBlinds()` — from the
 schedule, the button or the console — opens windows 1 & 2 only.
 
 Rule 1 needs the bed sensor. It's polled every 10 s, but only while the
-onboard checks (sunrise + 30, before close, not opened yet) pass. A failed or
+onboard checks (rule 1 not fired yet, sunrise + 30, before close, not opened
+yet) pass. Up more than 30 min before sunrise, the blinds open at sunrise + 30. A failed or
 stale reading (more than 30 s off our clock) means "don't open".
 
 ### 5.2 Enforcement inside a window
@@ -297,8 +298,10 @@ gantt
 | `g_manualAt` | time of the last button press or console command | button, console | daily refresh, reboot |
 | `g_sunrise`, `g_sunset`, `g_middayClose`, `g_middayOpen` | today's times, local seconds since midnight | `calculateSunSchedule()` at boot and 2:00 daily | — |
 
-All of these live in RAM. After a reboot they're empty, which is safe
-because no rule acts outside its 5-minute window.
+All of these live in RAM. After a reboot they're empty. Rules 1′–4 only act
+inside their fixed 5-minute windows, so a reboot doesn't move anything for them.
+Rule 1 has no fixed window: a reboot later in the day, while nobody is in bed,
+opens the bedroom blinds again.
 
 ### 5.4 Console overrides
 
