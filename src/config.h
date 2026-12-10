@@ -95,6 +95,13 @@ constexpr int GEO_COORD_DECIMALS {4};
 // How often (ms) to check WiFi connectivity and re-join if disconnected
 constexpr uint32_t WIFI_CHECK_INTERVAL_MS {60000};
 
+// Over-the-air updates (ArduinoOTA; upload with `pio run -e <room>_controller
+// -t upload`, password OTA_PASSWORD from credentials.h). A newly uploaded
+// firmware must run this long with OTA listening before it's marked good;
+// if it crashes or reboots sooner, the bootloader rolls back to the previous
+// firmware, so a bad upload can't lock out further OTA updates.
+constexpr uint32_t OTA_CONFIRM_MS {60000};
+
 // RS485 ///////////////////////////////////////////////////////////////////////
 
 const uint8_t NUM_ACTUATORS  {3};

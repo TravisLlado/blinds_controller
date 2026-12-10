@@ -70,8 +70,31 @@ controllers share the same source; the room is picked at compile time with
 
 All rooms close at sunset − 30 min.
 
-WiFi credentials come from `credentials.h`, found through the
-`CREDENTIALS_INCLUDE` environment variable (not in the repo).
+WiFi credentials and the OTA password (`OTA_PASSWORD`) come from
+`credentials.h`, found through the `CREDENTIALS_INCLUDE` environment variable
+(not in the repo).
+
+### 2.1 Uploading
+
+Controllers update over WiFi (ArduinoOTA). Each controller env has
+`upload_protocol = espota` and `upload_port = <mDNS name>.local`, and
+[ota_upload.py](../ota_upload.py) adds the password from `credentials.h`:
+
+In the PlatformIO sidebar, each controller env has **Custom → Upload OTA**
+and **Custom → Upload USB** (port auto-detected). The plain **Upload** task
+is OTA. From the command line:
+
+```sh
+pio run -e bedroom_controller -t upload_ota                             # WiFi
+pio run -e bedroom_controller -t upload_usb                             # USB, auto-detected port
+pio run -e bedroom_controller -t upload --upload-port /dev/cu.usbmodem…  # USB, this port
+```
+Actuators have no WiFi and are still flashed over USB.
+
+A new OTA firmware starts as "pending". `loop()` marks it good after
+`OTA_CONFIRM_MS` (60 s). If it crashes or reboots before then, the
+bootloader goes back to the previous firmware, so a broken upload can't take
+OTA away. USB-flashed firmware isn't pending, so this doesn't apply to it.
 
 ## 3. Source map
 
@@ -85,6 +108,7 @@ WiFi credentials come from `credentials.h`, found through the
 | [fast_trig.h](../src/fast_trig.h) | actuator | Lookup-table sine for the motor drive |
 | [button.cpp](../src/button.cpp) / [.h](../src/button.h) | both | Debounced button with short-press and long-press callbacks |
 | [config.h](../src/config.h) | both | Room table, pins, protocol constants, motion and schedule tuning |
+| [ota_upload.py](../ota_upload.py) | build machine | PlatformIO script: Upload OTA / Upload USB tasks, OTA password for WiFi uploads |
 
 ---
 
@@ -95,7 +119,9 @@ WiFi credentials come from `credentials.h`, found through the
 `setup()` ([controller.cpp:409](../src/controller.cpp#L409)) runs once. Every
 network step **retries forever**, so the controller doesn't reach `loop()` —
 and the button doesn't work — until WiFi, NTP and the geolocation lookup have
-all succeeded.
+all succeeded. OTA starts right after WiFi, and the NTP and geolocation retry
+waits keep answering OTA uploads, so a controller stuck there can still be
+updated.
 
 ```mermaid
 flowchart TD
@@ -103,7 +129,8 @@ flowchart TD
   S1 --> S2{"WiFi connected?"}
   S2 -- no --> S2w["wait 5 s, retry"] --> S2
   S2 -- yes --> S3["mDNS: ROOMblinds.local"]
-  S3 --> S4{"NTP synced?"}
+  S3 --> S3a["ArduinoOTA.begin"]
+  S3a --> S4{"NTP synced?"}
   S4 -- no --> S4w["wait 5 s, retry"] --> S4
   S4 -- yes --> S5{"ip-api lat/lon?"}
   S5 -- no --> S5w["wait 5 s, retry"] --> S5
@@ -122,6 +149,7 @@ thing at a time.
 
 ```mermaid
 flowchart TD
+  LA["ArduinoOTA.handle<br/>after 60 s: mark firmware good"] --> L0
   L0["runPendingCommand<br/>console command, if any"] --> L1["button.update<br/>may call buttonAction / buttonLongPressAction"]
   L1 --> L2{"60 s since WiFi check?"}
   L2 -- yes --> L2a["reconnect if dropped"]
@@ -431,6 +459,7 @@ server; long operations block the loop.
 | `queryActuators()` | up to 600 ms if no one answers |
 | Bed-sensor poll | up to ~1.5 s, more if `bedoccupancy.local` doesn't resolve |
 | Daily NTP sync | up to 10 s |
+| OTA upload | the whole upload (tens of seconds), then the controller reboots |
 
 While the loop is blocked the button isn't read, the scheduler doesn't run,
 and console commands wait in the queue.
@@ -484,3 +513,4 @@ All in [config.h](../src/config.h).
 | `COMMAND_RETRY_COUNT` | 3 | config/command resends |
 | `BUTTON_DEBOUNCE_MS` / `SHORT_PRESS_MS` / `LONG_PRESS_MS` | 100 / 500 / 1000 ms | button timing |
 | `STATUS_INTERVAL_MS` | 10 s | status line and actuator poll |
+| `OTA_CONFIRM_MS` | 60 s | a new OTA firmware is marked good after running this long |

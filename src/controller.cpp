@@ -6,6 +6,8 @@
 #include <HardwareSerial.h>
 #include <WiFi.h>
 #include <ESPmDNS.h>
+#include <ArduinoOTA.h>
+#include <esp_ota_ops.h>
 #include <ESPAsyncWebServer.h>
 #include <WebConsole.h>
 #include <Preferences.h>
@@ -145,6 +147,11 @@ uint32_t g_bedFailsSinceOk {0};
 unsigned long lastWifiCheckMs     {0};
 int           lastDailyRefreshDay {-1};
 
+// OTA rollback: tell the Arduino core not to mark a new firmware good at
+// boot; loop() does it after OTA_CONFIRM_MS (see config.h).
+extern "C" bool verifyRollbackLater() { return true; }
+bool g_otaConfirmed {false};
+
 // Sunrise action time, clamped to MIN_SUNRISE_ACTION_TIME (never before 7 AM).
 static inline int32_t sunriseActionTimeClamped() {
   const int32_t t{g_sunrise + SUNRISE_ACTION_OFFSET};
@@ -229,10 +236,33 @@ static bool outOfBedLongEnough() {
 
 // Look up site location from the public IP -- blocks with retries until
 // success, since the sun calculations need it.
+// delay() that keeps answering OTA uploads, for setup()'s retry loops --
+// a firmware stuck retrying the network can still be replaced.
+static void delayHandlingOta(uint32_t ms) {
+  const uint32_t start{millis()};
+  while (millis() - start < ms) {
+    ArduinoOTA.handle();
+    delay(10);
+  }
+}
+
+// Listen for OTA uploads on <MDNS_HOSTNAME>.local. Our own MDNS.begin()
+// already publishes the hostname, so ArduinoOTA's mDNS is turned off.
+static void startOta() {
+  ArduinoOTA.setHostname(MDNS_HOSTNAME);
+  ArduinoOTA.setPassword(OTA_PASSWORD);
+  ArduinoOTA.setMdnsEnabled(false);
+  ArduinoOTA.onStart([]() { Serial.println("OTA update starting..."); });
+  ArduinoOTA.onEnd([]() { Serial.println("OTA update done, rebooting."); });
+  ArduinoOTA.onError([](ota_error_t err) { Serial.printf("OTA error %u\n", err); });
+  ArduinoOTA.begin();
+  Serial.println("OTA ready.");
+}
+
 void fetchGeoBlocking() {
   while (!WebInfo::fetchGeo(geoLat, geoLon)) {
     Serial.println("Geo lookup failed, retrying in 5s...");
-    delay(RETRY_DELAY_MS);
+    delayHandlingOta(RETRY_DELAY_MS);
   }
   Serial.printf("Geo approx: %.*f, %.*f\n", GEO_COORD_DECIMALS, geoLat,
                 GEO_COORD_DECIMALS, geoLon);
@@ -585,6 +615,8 @@ void setup() {
   } else {
     Serial.println("mDNS failed");
   }
+  // Start OTA as early as possible, right after the network is up
+  startOta();
   Serial.println("Console: http://" + WiFi.localIP().toString() + "/");
 
   // Set the clock from NTP -- there's no battery-backed RTC, so the first
@@ -592,7 +624,7 @@ void setup() {
   WebInfo::initTime(TIMEZONE_POSIX);
   while (!WebInfo::clockValid() && !WebInfo::syncClock(NTP_SYNC_TIMEOUT_MS)) {
     Serial.println("Time sync failed, retrying in 5s...");
-    delay(RETRY_DELAY_MS);
+    delayHandlingOta(RETRY_DELAY_MS);
   }
 
   // Look up location once at power-on (the house doesn't move)
@@ -648,6 +680,18 @@ void setup() {
 
 void loop() {
   const unsigned long now{millis()};
+
+  // Answer OTA uploads; blocks for the whole upload, then reboots
+  ArduinoOTA.handle();
+
+  // A new OTA firmware that's run OTA_CONFIRM_MS is good: cancel rollback.
+  // (Harmless no-op for USB-flashed firmware.)
+  if (!g_otaConfirmed && now >= OTA_CONFIRM_MS) {
+    g_otaConfirmed = true;
+    if (esp_ota_mark_app_valid_cancel_rollback() == ESP_OK) {
+      Serial.println("Firmware confirmed.");
+    }
+  }
 
   // Run any command typed in the browser console
   runPendingCommand();
